@@ -9,6 +9,7 @@ import mqtt from "mqtt";
 import { DEFAULT_INO_PATH, readInoCredentials, redactSecret } from "./credentials.js";
 
 const DEFAULT_CONFIG_PATH = fileURLToPath(new URL("../thinx-device.config.json", import.meta.url));
+const DEFAULT_LOCAL_CONFIG_PATH = fileURLToPath(new URL("../thinx-device.local.json", import.meta.url));
 const DEFAULT_STATE_PATH = fileURLToPath(new URL("../.thinx-device-state.json", import.meta.url));
 const DEFAULT_NETWORK_INTERFACES = ["en0", "eth0", "wlan0"];
 const DEFAULT_CHECKIN_INTERVAL_SECONDS = 300;
@@ -39,6 +40,30 @@ function normalizeBaseUrl(value) {
     return raw.replace(/\/+$/, "");
   }
   return `https://${raw}`;
+}
+
+// Cookie jar helpers for the owner login CSRF handshake. Cookie and token
+// values are never logged or put into error messages.
+function setCookieList(response) {
+  const headers = response && response.headers;
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
+  const raw = typeof headers.get === "function" ? headers.get("set-cookie") : undefined;
+  return raw ? raw.split(/,(?=\s*[^;,=\s]+=)/) : [];
+}
+
+function cookieJar(setCookies) {
+  const jar = new Map();
+  for (const line of setCookies) {
+    const pair = String(line).split(";")[0];
+    const eq = pair.indexOf("=");
+    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+  }
+  return jar;
+}
+
+function cookieHeader(jar) {
+  return Array.from(jar, ([name, value]) => `${name}=${value}`).join("; ");
 }
 
 function readJsonFile(filePath, fallback) {
@@ -156,7 +181,9 @@ export class ThinxDeviceClient extends EventEmitter {
   resolveConfig(options = {}) {
     const inoPath = options.inoPath || process.env.THINX_EXAMPLE_INO || DEFAULT_INO_PATH;
     const configPath = options.configPath || process.env.THINX_CONFIG_PATH || DEFAULT_CONFIG_PATH;
-    const fileConfig = readJsonFile(configPath, {});
+    // Optional git-ignored overlay for secrets (owner login, API key). Values here win over the tracked config.
+    const localConfigPath = options.localConfigPath || process.env.THINX_LOCAL_CONFIG_PATH || DEFAULT_LOCAL_CONFIG_PATH;
+    const fileConfig = { ...readJsonFile(configPath, {}), ...readJsonFile(localConfigPath, {}) };
     const inoCredentials = readInoCredentials(inoPath);
 
     const cloudUrl = options.cloudUrl || process.env.THINX_CLOUD_URL || fileConfig.cloudUrl || "https://app.thinx.cloud";
@@ -621,10 +648,34 @@ export class ThinxDeviceClient extends EventEmitter {
       );
     }
 
-    const url = `${this.apiBaseUrl(overrides)}/api/v2/login`;
+    // The console API enforces CSRF on /api/v2/login: prime a session with
+    // GET /api/v2/csrf-token, then echo the token in X-XSRF-TOKEN together with
+    // the session and XSRF-TOKEN cookies. Bearer calls after login are exempt.
+    const base = this.apiBaseUrl(overrides);
+    const prime = await this.fetchImpl(`${base}/api/v2/csrf-token`, {
+      method: "GET",
+      headers: { Accept: "application/json" }
+    });
+    if (!prime.ok) {
+      throw new Error(`Owner login CSRF priming failed with HTTP ${prime.status}`);
+    }
+    const jar = cookieJar(setCookieList(prime));
+    const primePayload = tryJson(await prime.text()) || {};
+    const xsrfToken = primePayload.csrf_token || primePayload.response?.csrf_token || jar.get("XSRF-TOKEN");
+    if (!xsrfToken) {
+      throw new Error("Owner login CSRF priming returned no token.");
+    }
+    if (!jar.has("XSRF-TOKEN")) jar.set("XSRF-TOKEN", xsrfToken);
+
+    const url = `${base}/api/v2/login`;
     const response = await this.fetchImpl(url, {
       method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Cookie: cookieHeader(jar),
+        "X-XSRF-TOKEN": xsrfToken
+      },
       body: JSON.stringify({ username, password })
     });
     const text = await response.text();

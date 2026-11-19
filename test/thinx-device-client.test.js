@@ -11,6 +11,9 @@ function tempPath(name) {
   return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "thinx-mcp-device-")), name);
 }
 
+// Keep tests hermetic: never read the developer's git-ignored secrets overlay.
+process.env.THINX_LOCAL_CONFIG_PATH = tempPath("absent.local.json");
+
 test("reads API key and owner ID from Arduino example", () => {
   const inoPath = tempPath("example.ino");
   fs.writeFileSync(
@@ -111,7 +114,13 @@ function mockFetch(routes) {
     if (!route) {
       return { ok: false, status: 404, text: async () => JSON.stringify({ success: false, error: "no_route" }) };
     }
-    return { ok: route.ok !== false, status: route.status || 200, text: async () => route.text };
+    const setCookies = route.setCookie || [];
+    return {
+      ok: route.ok !== false,
+      status: route.status || 200,
+      headers: { getSetCookie: () => setCookies },
+      text: async () => route.text
+    };
   };
   fetchImpl.calls = calls;
   return fetchImpl;
@@ -190,6 +199,10 @@ test("ownerLogin posts credentials and caches the session token", async () => {
   const futureExp = Math.floor(Date.now() / 1000) + 3600;
   const jwt = fakeJwt(futureExp);
   const fetchImpl = mockFetch({
+    "GET https://console.thinx.cloud/api/v2/csrf-token": {
+      text: JSON.stringify({ csrf_token: "xsrf-abc" }),
+      setCookie: ["x-thx-core=sess-1; Path=/; HttpOnly; Secure", "XSRF-TOKEN=xsrf-abc; Path=/; Secure"]
+    },
     "POST https://console.thinx.cloud/api/v2/login": {
       text: JSON.stringify({ success: true, access_token: jwt, refresh_token: "refresh-xyz" })
     }
@@ -205,12 +218,20 @@ test("ownerLogin posts credentials and caches the session token", async () => {
   const session = await client.ownerLogin();
   assert.equal(session.accessToken, jwt);
   assert.equal(session.expiresAt, futureExp);
-  assert.deepEqual(JSON.parse(fetchImpl.calls[0].body), { username: "test", password: "tset" });
+  assert.equal(fetchImpl.calls[0].url, "https://console.thinx.cloud/api/v2/csrf-token");
+  const login = fetchImpl.calls[1];
+  assert.deepEqual(JSON.parse(login.body), { username: "test", password: "tset" });
+  assert.equal(login.headers["X-XSRF-TOKEN"], "xsrf-abc");
+  assert.equal(login.headers.Cookie, "x-thx-core=sess-1; XSRF-TOKEN=xsrf-abc");
 });
 
 test("getEnvironment auto-logs-in when only credentials are configured", async () => {
   const jwt = fakeJwt(Math.floor(Date.now() / 1000) + 3600);
   const fetchImpl = mockFetch({
+    "GET https://console.thinx.cloud/api/v2/csrf-token": {
+      text: JSON.stringify({ csrf_token: "xsrf-abc" }),
+      setCookie: ["x-thx-core=sess-1; Path=/; HttpOnly; Secure", "XSRF-TOKEN=xsrf-abc; Path=/; Secure"]
+    },
     "POST https://console.thinx.cloud/api/v2/login": {
       text: JSON.stringify({ success: true, access_token: jwt, refresh_token: "r" })
     },
@@ -228,6 +249,38 @@ test("getEnvironment auto-logs-in when only credentials are configured", async (
 
   const result = await client.getEnvironment({ udid: "udid-1" });
   assert.deepEqual(result.environment, { region: "eu" });
-  assert.equal(fetchImpl.calls[0].url, "https://console.thinx.cloud/api/v2/login");
-  assert.equal(fetchImpl.calls[1].headers.Authorization, `Bearer ${jwt}`);
+  assert.equal(fetchImpl.calls[1].url, "https://console.thinx.cloud/api/v2/login");
+  assert.equal(fetchImpl.calls[2].headers.Authorization, `Bearer ${jwt}`);
+  assert.equal(fetchImpl.calls[2].headers.Cookie, undefined);
+});
+
+test("ownerLogin falls back to the XSRF-TOKEN cookie and reports a failed prime", async () => {
+  const jwt = fakeJwt(Math.floor(Date.now() / 1000) + 3600);
+  const fetchImpl = mockFetch({
+    "GET https://console.thinx.cloud/api/v2/csrf-token": {
+      text: JSON.stringify({}),
+      setCookie: ["XSRF-TOKEN=cookie-only; Path=/"]
+    },
+    "POST https://console.thinx.cloud/api/v2/login": {
+      text: JSON.stringify({ success: true, access_token: jwt })
+    }
+  });
+  const client = new ThinxDeviceClient({
+    statePath: tempPath("state.json"),
+    ownerUsername: "test",
+    ownerPassword: "tset",
+    apiUrl: "https://console.thinx.cloud",
+    fetch: fetchImpl
+  });
+  await client.ownerLogin();
+  assert.equal(fetchImpl.calls[1].headers["X-XSRF-TOKEN"], "cookie-only");
+
+  const failing = new ThinxDeviceClient({
+    statePath: tempPath("state2.json"),
+    ownerUsername: "test",
+    ownerPassword: "tset",
+    apiUrl: "https://console.thinx.cloud",
+    fetch: mockFetch({})
+  });
+  await assert.rejects(() => failing.ownerLogin(), /CSRF priming failed with HTTP 404/);
 });
