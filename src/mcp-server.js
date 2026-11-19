@@ -18,7 +18,7 @@ function tool(name, description, inputSchema) {
 }
 
 const tools = [
-  tool("thinx_register", "Register this emulated THiNX device and persist the returned UDID.", {
+  tool("thinx_register", "Register (check in) this emulated THiNX device, persist the returned UDID, then connect MQTT and listen on the device channel (unless connectMqtt is false).", {
     type: "object",
     additionalProperties: false,
     properties: {
@@ -27,7 +27,30 @@ const tools = [
       apiPort: { type: ["number", "string"], description: "Optional API port override." },
       alias: { type: "string", description: "Optional device alias to report." },
       udid: { type: "string", description: "Optional existing UDID to report during check-in." },
-      mac: { type: "string", description: "Optional device MAC/client id override." }
+      mac: { type: "string", description: "Optional device MAC/client id override." },
+      platform: {
+        type: "string",
+        description:
+          "Platform to report, e.g. \"platformio\" or \"arduino\" (expanded to \"<platform>:<mcu>\"). Persisted for later check-ins. THiNX builds/serves OTT firmware only for arduino and platformio."
+      },
+      mcu: { type: "string", description: "MCU suffix for arduino/platformio platforms. Defaults to esp32." },
+      firmwareVersionShort: {
+        type: "string",
+        description: "Semver version to report. THiNX offers an OTT update only when the built firmware version is newer."
+      },
+      envHash: { type: "string", description: "Optional env_hash to report." },
+      autoDownload: {
+        type: "boolean",
+        description: "Download the firmware when the check-in returns FIRMWARE_UPDATE with an OTT. Defaults to config autoDownloadFirmware (true)."
+      },
+      adoptVersion: {
+        type: "boolean",
+        description: "After an automatic download, report the downloaded version on later check-ins (simulates a successful install)."
+      },
+      connectMqtt: {
+        type: "boolean",
+        description: "Connect MQTT and subscribe to the device channel after a successful check-in. Defaults to config autoConnectMqtt (true)."
+      }
     }
   }),
   tool("thinx_connect_mqtt", "Connect to THiNX MQTT as the registered device and listen on device channels.", {
@@ -39,7 +62,13 @@ const tools = [
       mqttHost: { type: "string", description: "MQTT host override." },
       mqttPort: { type: ["number", "string"], description: "MQTT port override. 1883 for MQTT, 8883 for MQTTS." },
       mqttProtocol: { type: "string", enum: ["mqtt", "mqtts"], description: "MQTT protocol override." },
-      subscribeWildcard: { type: "boolean", description: "Subscribe to /owner/udid/# in addition to /owner/udid." },
+      subscribeShared: { type: "boolean", description: "Subscribe to /owner/shared/# (granted by the device ACL). Defaults to true." },
+      subscribeWildcard: {
+        type: "boolean",
+        description: "Also subscribe to /owner/udid/#. Not in the default device ACL; a refusal is reported in subscriptions. Defaults to false."
+      },
+      connectAttempts: { type: "number", description: "Connection attempts before giving up. Defaults to 3." },
+      retryDelayMs: { type: "number", description: "Delay between attempts in milliseconds. Defaults to 2000." },
       timeoutMs: { type: "number", description: "Connection timeout in milliseconds." }
     }
   }),
@@ -67,6 +96,58 @@ const tools = [
       retain: { type: "boolean", description: "Retain the MQTT status message. Defaults to true." }
     }
   }),
+  tool(
+    "thinx_publish_notification",
+    "Publish an actionable notification to the device channel /owner/udid as a real THiNX device would. The THiNX cloud/console shows it with action buttons; the user's response comes back on the same channel. Emits { notification: { title?, body, response_type } } with no response field.",
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["body"],
+      properties: {
+        body: { type: "string", description: "Notification body text shown to the user." },
+        title: { type: "string", description: "Optional title (cosmetic; the console overrides it with \"Device Interaction\")." },
+        responseType: {
+          type: "string",
+          enum: ["bool", "string"],
+          description: "Expected response type. bool → true/false; string → \"yes\"/\"no\". Defaults to bool."
+        },
+        retain: { type: "boolean", description: "Retain the MQTT message. Defaults to false (a retained actionable would re-fire on reconnect)." }
+      }
+    }
+  ),
+  tool(
+    "thinx_request_ott",
+    "Request a one-time firmware token via POST /device/firmware { use: \"ott\" } using the device API key. Stores it as the pending update.",
+    {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        udid: { type: "string", description: "Device UDID. Defaults to the registered device." },
+        cloudUrl: { type: "string", description: "Override THiNX device API base URL." },
+        apiPort: { type: ["number", "string"], description: "Optional API port override." }
+      }
+    }
+  ),
+  tool(
+    "thinx_download_firmware",
+    "Download firmware via GET /device/firmware?ott=<token> and store the binary on disk (never flashed or executed). Uses the given ott, else the pending OTT from the last FIRMWARE_UPDATE check-in/MQTT push, else requests a new OTT.",
+    {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ott: { type: "string", description: "One-time token. Defaults to the pending update token." },
+        requestNew: { type: "boolean", description: "Ignore any pending token and request a fresh OTT first." },
+        version: { type: "string", description: "Version label for the stored file. Defaults to the version offered with the OTT." },
+        adoptVersion: {
+          type: "boolean",
+          description: "Report the downloaded version on later check-ins (simulates a successful install)."
+        },
+        firmwareDir: { type: "string", description: "Directory to store the binary. Defaults to ./firmware." },
+        cloudUrl: { type: "string", description: "Override THiNX device API base URL." },
+        apiPort: { type: ["number", "string"], description: "Optional API port override." }
+      }
+    }
+  ),
   tool("thinx_disconnect_mqtt", "Disconnect the MQTT client.", {
     type: "object",
     additionalProperties: false,
@@ -116,6 +197,19 @@ const tools = [
         merge: { type: "boolean", description: "Merge with existing environment (default true). Set false to replace it entirely." }
       }
     }
+  ),
+  tool(
+    "thinx_exec",
+    "Run a shell command through the device command sandbox (Docker by default; host shell only when explicitly configured) and return stdout/stderr/exit code. Applies the same allow-list policy as MQTT cmd messages; does not publish to MQTT.",
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["command"],
+      properties: {
+        command: { type: "string", description: "Shell command to run in the sandbox." },
+        dryRun: { type: "boolean", description: "Only return the allow/deny decision without running anything." }
+      }
+    }
   )
 ];
 
@@ -154,6 +248,12 @@ export class McpJsonRpcServer {
         return textResult(this.client.recentMessages(args.limit));
       case "thinx_publish_status":
         return textResult(this.client.publishStatus(args.message, { retain: args.retain }));
+      case "thinx_publish_notification":
+        return textResult(this.client.publishNotification(args));
+      case "thinx_request_ott":
+        return textResult(await this.client.requestOtt(args));
+      case "thinx_download_firmware":
+        return textResult(await this.client.downloadFirmware(args));
       case "thinx_disconnect_mqtt":
         return textResult(this.client.disconnectMqtt());
       case "thinx_login":
@@ -163,6 +263,8 @@ export class McpJsonRpcServer {
         return textResult(await this.client.getEnvironment(args));
       case "thinx_set_environment":
         return textResult(await this.client.setEnvironment(args.environment, args));
+      case "thinx_exec":
+        return textResult(await this.client.dispatchCommand(args.command, { dryRun: args.dryRun }));
       default:
         return textResult(`Unknown tool: ${name}`, true);
     }
@@ -200,6 +302,7 @@ export class McpJsonRpcServer {
           return;
         case "shutdown":
           this.client.disconnectMqtt();
+          await this.client.closeCommandRunner();
           this.sendResult(id, {});
           return;
         default:
@@ -261,6 +364,39 @@ export class McpJsonRpcServer {
     this.client.on("checkin-error", (error) => {
       process.stderr.write(`[thinx-mcp-device] Check-in error: ${error.message}\n`);
     });
+
+    this.client.on("firmware-error", (error) => {
+      process.stderr.write(`[thinx-mcp-device] Firmware download error: ${error.message}\n`);
+    });
+
+    this.client.on("firmware-downloaded", (download) => {
+      process.stderr.write(`[thinx-mcp-device] Firmware stored: ${download.path} (${download.size} bytes, md5 ${download.md5})\n`);
+    });
+
+    this.client.on("command-run", (reply) => {
+      process.stderr.write(`[thinx-mcp-device] command (${reply.source}) ${reply.status} exit=${reply.exitCode ?? "-"}: ${reply.cmd}\n`);
+    });
+
+    this.client.on("command-error", (error) => {
+      process.stderr.write(`[thinx-mcp-device] Command error: ${error.message}\n`);
+    });
+
+    this.client.on("notification-published", (info) => {
+      process.stderr.write(`[thinx-mcp-device] notification published on ${info.topic}: ${info.outstanding?.body ?? ""}\n`);
+    });
+
+    this.client.on("notification-response", (info) => {
+      process.stderr.write(`[thinx-mcp-device] notification response (${info.via}) approved=${info.approved}: ${JSON.stringify(info.response)}\n`);
+    });
+
+    // Containers created with --rm keep running if the process just exits, so
+    // tear the sandbox down on a signal before leaving.
+    for (const signal of ["SIGINT", "SIGTERM"]) {
+      process.on(signal, () => {
+        this.client.disconnectMqtt();
+        this.client.closeCommandRunner().finally(() => process.exit(0));
+      });
+    }
   }
 }
 

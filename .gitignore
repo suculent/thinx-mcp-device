@@ -2,3 +2,4 @@ node_modules/
 .thinx-device-state.json
 
 thinx-device.local.json
+firmware/
