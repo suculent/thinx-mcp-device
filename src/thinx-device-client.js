@@ -199,6 +199,45 @@ export function extractFirmwareUpdate(payload) {
   return undefined;
 }
 
+// Owner-side device views (thinx_owner_* tools). Only these fields leave the
+// tool; MAC, owner, keys and the rest of the CouchDB document are dropped.
+const OWNER_DEVICE_FIELDS = [
+  "udid", "alias", "status", "lastupdate", "firmware", "version", "platform",
+  "commit", "rssi", "snr", "env_hash"
+];
+const UDID_PATTERN = /^[0-9a-fA-F-]{8,64}$/;
+
+export function ownerDeviceView(device, { includeLocation = false } = {}) {
+  const view = {};
+  for (const key of OWNER_DEVICE_FIELDS) {
+    if (device && device[key] !== undefined && device[key] !== null) view[key] = device[key];
+  }
+  const lat = device?.lat;
+  const lon = device?.lon;
+  const hasLocation = lat != null && lon != null && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon));
+  view.has_location = hasLocation;
+  if (includeLocation && hasLocation) {
+    view.lat = Number(lat);
+    view.lon = Number(lon);
+  }
+  return view;
+}
+
+function unwrapDeviceList(payload) {
+  const candidates = [payload?.response?.devices, payload?.devices, payload?.response, payload];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate;
+  }
+  return [];
+}
+
+function checkUdid(udid) {
+  if (typeof udid !== "string" || !UDID_PATTERN.test(udid)) {
+    throw new Error("udid must be a THiNX device UDID (hex digits and dashes).");
+  }
+  return udid;
+}
+
 function decodeJwtExpiry(token) {
   try {
     const part = String(token).split(".")[1];
@@ -1384,6 +1423,118 @@ export class ThinxDeviceClient extends EventEmitter {
       keys: Object.keys(nextEnvironment),
       response: payload
     };
+  }
+
+  // Owner-side reads: GET /api/v2/device (list) and POST /api/v2/device
+  // (detail), the same routes the console uses. Location is left out unless
+  // includeLocation is true.
+  async listOwnerDevices(overrides = {}) {
+    this.reloadConfig(overrides);
+    const token = await this.resolveOwnerToken(overrides);
+    const url = `${this.apiBaseUrl(overrides)}/api/v2/device`;
+    const response = await this.fetchImpl(url, { method: "GET", headers: this.ownerAuthHeaders(token) });
+    const text = await response.text();
+    const payload = tryJson(text);
+    if (!response.ok) {
+      const suffix = payload ? JSON.stringify(payload) : text.slice(0, 300);
+      throw new Error(`List devices failed with HTTP ${response.status}: ${suffix}`);
+    }
+    const devices = unwrapDeviceList(payload).map((device) =>
+      ownerDeviceView(device, { includeLocation: overrides.includeLocation === true })
+    );
+    return { count: devices.length, devices };
+  }
+
+  async getOwnerDeviceStatus(overrides = {}) {
+    this.reloadConfig(overrides);
+    const udid = checkUdid(overrides.udid);
+    const token = await this.resolveOwnerToken(overrides);
+    const url = `${this.apiBaseUrl(overrides)}/api/v2/device`;
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      headers: this.ownerAuthHeaders(token),
+      body: JSON.stringify({ udid })
+    });
+    const text = await response.text();
+    const payload = tryJson(text);
+    if (!response.ok) {
+      const suffix = payload ? JSON.stringify(payload) : text.slice(0, 300);
+      throw new Error(`Device status failed with HTTP ${response.status}: ${suffix}`);
+    }
+    const device = payload?.response || payload || {};
+    if (typeof device !== "object" || Array.isArray(device)) {
+      throw new Error(`Device status returned no device record: ${JSON.stringify(payload).slice(0, 300)}`);
+    }
+    return ownerDeviceView({ udid, ...device }, { includeLocation: overrides.includeLocation === true });
+  }
+
+  // Owner-side publish to another device's channel /owner/udid. The THiNX API
+  // routes that should do this (/api/v2/device/notification, .../configuration)
+  // return success without publishing while messenger.DISABLE_SLACK is set, so
+  // this opens its own short-lived MQTT session with the owner API key on the
+  // target device's username. It uses its own client id (never the device's,
+  // which would drop the real device's session), sets no last will and never
+  // touches the status topic. clear: true publishes an empty retained payload,
+  // which removes a retained message from the broker.
+  async publishToDevice(overrides = {}) {
+    this.reloadConfig(overrides);
+    this.validateCredentials();
+    const udid = checkUdid(overrides.udid);
+    const owner = overrides.ownerId || this.ownerId;
+    if (!owner) throw new Error("No owner id configured.");
+    const clear = overrides.clear === true;
+    if (!clear && overrides.message === undefined) {
+      throw new Error("Pass a message, or clear: true to remove a retained message.");
+    }
+    const retain = clear ? true : overrides.retain === true;
+    const payload = clear
+      ? ""
+      : typeof overrides.message === "string"
+        ? overrides.message
+        : JSON.stringify(overrides.message);
+    const topic = `/${owner}/${udid}`;
+    const url = buildMqttUrl(this.config, overrides);
+    const timeoutMs = Number(overrides.timeoutMs || 20000);
+    const clientId = `thinx-mcp-owner-${crypto.randomBytes(4).toString("hex")}`;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const client = this.mqttConnectImpl(url, {
+        clientId,
+        clean: true,
+        reconnectPeriod: 0,
+        connectTimeout: timeoutMs,
+        username: udid,
+        password: overrides.apiKey || this.config.apiKey
+      });
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        client.end(true);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const timer = setTimeout(() => finish(new Error(`MQTT publish to ${udid} timed out.`)), timeoutMs);
+      client.on("error", (error) => finish(new Error(`MQTT publish to ${udid} failed: ${error.message}`)));
+      client.on("connect", () => {
+        client.publish(topic, payload, { qos: 1, retain }, (error) => {
+          if (error) {
+            finish(new Error(`MQTT publish to ${udid} failed: ${error.message}`));
+            return;
+          }
+          finish(null, {
+            udid,
+            topic,
+            retain,
+            cleared: clear,
+            bytes: Buffer.byteLength(payload),
+            clientId,
+            publishedAt: new Date().toISOString()
+          });
+        });
+      });
+    });
   }
 
   safeState() {

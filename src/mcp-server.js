@@ -116,6 +116,52 @@ const tools = [
     }
   ),
   tool(
+    "thinx_owner_list_devices",
+    "List the owner's devices via GET /api/v2/device (owner session). Returns udid, alias, status, lastupdate, firmware, version, platform, commit, rssi, snr, env_hash and has_location; MAC, keys and the rest of the record are dropped.",
+    {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        includeLocation: { type: "boolean", description: "Include lat/lon when stored. Defaults to false." },
+        apiUrl: { type: "string", description: "API base URL override, for example https://app.thinx.cloud." }
+      }
+    }
+  ),
+  tool(
+    "thinx_owner_device_status",
+    "Read any owned device's stored status via POST /api/v2/device (owner session): status word, last update, firmware, version, platform, rssi, snr and has_location.",
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["udid"],
+      properties: {
+        udid: { type: "string", description: "Target device UDID." },
+        includeLocation: { type: "boolean", description: "Include lat/lon when stored. Defaults to false." },
+        apiUrl: { type: "string", description: "API base URL override." }
+      }
+    }
+  ),
+  tool(
+    "thinx_owner_publish",
+    "Publish a message to another owned device's channel /owner/udid over a short-lived MQTT session (owner API key, target UDID as username, own client id, no last will). Use retain so a sleeping device gets it at its next connect; clear removes a retained message.",
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["udid"],
+      properties: {
+        udid: { type: "string", description: "Target device UDID." },
+        message: {
+          description: "String or JSON-compatible payload. Not needed with clear.",
+          oneOf: [{ type: "string" }, { type: "object" }, { type: "array" }, { type: "number" }, { type: "boolean" }]
+        },
+        retain: { type: "boolean", description: "Retain the message on the broker. Defaults to false." },
+        clear: { type: "boolean", description: "Publish an empty retained payload to remove a retained message. Defaults to false." },
+        mqttUrl: { type: "string", description: "Full MQTT URL override." },
+        timeoutMs: { type: "number", description: "Connect and publish timeout in milliseconds. Defaults to 20000." }
+      }
+    }
+  ),
+  tool(
     "thinx_request_ott",
     "Request a one-time firmware token via POST /device/firmware { use: \"ott\" } using the device API key. Stores it as the pending update.",
     {
@@ -263,6 +309,12 @@ export class McpJsonRpcServer {
         return textResult(await this.client.getEnvironment(args));
       case "thinx_set_environment":
         return textResult(await this.client.setEnvironment(args.environment, args));
+      case "thinx_owner_list_devices":
+        return textResult(await this.client.listOwnerDevices(args));
+      case "thinx_owner_device_status":
+        return textResult(await this.client.getOwnerDeviceStatus(args));
+      case "thinx_owner_publish":
+        return textResult(await this.client.publishToDevice(args));
       case "thinx_exec":
         return textResult(await this.client.dispatchCommand(args.command, { dryRun: args.dryRun }));
       default:

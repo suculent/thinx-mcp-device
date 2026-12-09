@@ -60,6 +60,9 @@ For an MCP client, use:
 - `thinx_login`: logs in as the device owner and caches a session token.
 - `thinx_get_environment`: inspects the device's environment variables via `POST /api/v2/device`.
 - `thinx_set_environment`: sets environment variables via `PUT /api/v2/device` (merges by default).
+- `thinx_owner_list_devices`: lists the owner's devices via `GET /api/v2/device` (see [Owner-side device tools](#owner-side-device-tools)).
+- `thinx_owner_device_status`: reads any owned device's stored status via `POST /api/v2/device`.
+- `thinx_owner_publish`: publishes to another owned device's channel `/owner/udid` (retained or not, or clears a retained message).
 - `thinx_exec`: runs a shell command through the command sandbox and returns stdout/stderr/exit code (see [Remote commands](#remote-commands)).
 
 ### MQTT
@@ -238,6 +241,15 @@ it. You can also set it with `platform`/`mcu` in the config file or with
 The binary is written to `./firmware/<udid>-<version>-<timestamp>.bin` and its
 MD5 is checked against the `x-MD5` response header. The file is never flashed or
 executed. `thinx_status` shows `pendingUpdate` and `lastFirmwareDownload`.
+
+### Owner-side device tools
+
+These tools act on the owner's other devices, not on the emulated device.
+
+- `thinx_owner_list_devices` and `thinx_owner_device_status` need an owner session, the same as the environment tools. They return only `udid`, `alias`, `status`, `lastupdate`, `firmware`, `version`, `platform`, `commit`, `rssi`, `snr`, `env_hash` and `has_location`. MAC, owner and keys are dropped. `lat`/`lon` are added only with `includeLocation: true`.
+- `thinx_owner_publish` opens a short-lived MQTT session as the target device: username = target UDID, password = the configured API key, with its own client id `thinx-mcp-owner-<random>` (never the device's MAC, which would drop the real device's session) and no last will. It publishes QoS 1 to `/owner/udid` and disconnects. The broker accepts it only if the configured API key is valid for that device's MQTT login. Use `retain: true` so a sleeping device gets the message at its next connect, then `clear: true` afterwards to remove the retained message.
+
+Why not the API: `POST /api/v2/device/notification` and `/api/v2/device/configuration` answer success but publish nothing while `messenger.DISABLE_SLACK` is `true` (thinx-device-api `lib/thinx/messenger.js`, `publish()` returns early).
 
 ### Environment variable tools
 
